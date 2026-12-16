@@ -23,7 +23,21 @@ from src.features import (
     extract_structural_features,
     normalize_prompt,
 )
-from src.s3_utils import ensure_local_from_s3
+from src.s3_utils import ensure_local_from_s3, get_s3_client
+
+
+def log_routing_event_to_s3(event: dict) -> str:
+    """Persist a live routing decision JSON record to Amazon S3 (live_logs/)."""
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    key = f"live_logs/route_{ts}_{int(time.time() * 1000) % 10000}.json"
+    client = get_s3_client(region=AWS_REGION)
+    client.put_object(
+        Bucket=S3_BUCKET,
+        Key=key,
+        Body=json.dumps(event, indent=2).encode("utf-8"),
+        ContentType="application/json",
+    )
+    return f"s3://{S3_BUCKET}/{key}"
 
 st.set_page_config(
     page_title="CloudRoute AI — Cost-Aware LLM Router (AWS)",
@@ -452,6 +466,31 @@ def main():
                 monthly_large = large_cost_1k * monthly_k_queries
                 monthly_prop = cost_prop_1k * monthly_k_queries
                 monthly_saved = max(monthly_large - monthly_prop, 0.0)
+
+                # Persist live routing event to Amazon S3 when user explicitly clicks Route
+                if route_clicked:
+                    try:
+                        s3_log_uri = log_routing_event_to_s3({
+                            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "host": socket.gethostname(),
+                            "region": AWS_REGION,
+                            "instance_type": bundle["ec2_instance_type"],
+                            "lambda": round(float(lam), 5),
+                            "prompt_preview": clean_q[:160],
+                            "proposed_model": chosen_prop,
+                            "proposed_pred_quality_pct": round(qual_prop, 2),
+                            "proposed_cost_per_1k_usd": round(cost_prop_1k, 4),
+                            "baseline_constant_cost_model": chosen_cc,
+                            "baseline_always_large_model": large_model,
+                            "savings_vs_always_large_pct": round(savings_pct, 2),
+                            "live_latency_ms": round(prop_latency_ms, 3),
+                        })
+                        st.session_state["last_s3_log_uri"] = s3_log_uri
+                    except Exception as exc:
+                        st.session_state["last_s3_log_uri"] = f"S3 log warning: {exc}"
+
+                if st.session_state.get("last_s3_log_uri"):
+                    st.caption(f"☁️ Live Telemetry Persisted: `{st.session_state['last_s3_log_uri']}`")
 
                 # --- Winner Banner + KPI Strip ---
                 st.markdown(
