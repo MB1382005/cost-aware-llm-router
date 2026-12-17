@@ -1,0 +1,122 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  CS489 Cloud Computing Phase 2 (Bonus C3): Infrastructure-as-Code stack for the
+  Cost-Aware Multi-LLM Query Routing system (S3 with Versioning & SSE-S3,
+  Least-Privilege IAM Role + Instance Profile, VPC Security Group, and CloudWatch Alarm).
+
+Parameters:
+  BucketName:
+    Type: String
+    Default: cs489-llm-router-cfn-247319
+    Description: Globally unique S3 bucket name for raw/processed/artifacts/live_logs.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Target VPC ID in eu-north-1 (select vpc-0786916a826222cab).
+  ExistingInstanceId:
+    Type: String
+    Default: i-09b3c16f859b91a78
+    Description: EC2 Instance ID monitored by the CloudWatch CPU alarm.
+
+Resources:
+  RouterDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref BucketName
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Project
+          Value: CS489-Cost-Aware-LLM-Router
+
+  RouterEC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-ec2-s3-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LeastPrivilegeS3RouterAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !GetAtt RouterDataBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${RouterDataBucket.Arn}/*"
+
+  RouterInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${AWS::StackName}-instance-profile"
+      Roles:
+        - !Ref RouterEC2Role
+
+  RouterAppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: CS489 Cost-Aware LLM Router Security Group (HTTP 80 & App 8501)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Public HTTP access via ALB
+        - IpProtocol: tcp
+          FromPort: 8501
+          ToPort: 8501
+          CidrIp: 0.0.0.0/0
+          Description: Streamlit Live Control Plane
+      Tags:
+        - Key: Project
+          Value: CS489-Cost-Aware-LLM-Router
+
+  RouterHighCPUAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-ec2-high-cpu"
+      AlarmDescription: Triggers when CS489 EC2 router CPU exceeds 75% for 5 minutes.
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref ExistingInstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 75
+      ComparisonOperator: GreaterThanThreshold
+
+Outputs:
+  S3BucketName:
+    Description: Provisioned private versioned S3 bucket
+    Value: !Ref RouterDataBucket
+  IAMRoleArn:
+    Description: Least-privilege IAM Role ARN for EC2-to-S3 access
+    Value: !GetAtt RouterEC2Role.Arn
+  SecurityGroupId:
+    Description: Provisioned VPC Security Group ID
+    Value: !Ref RouterAppSecurityGroup
+  CloudWatchAlarmName:
+    Description: Provisioned CloudWatch High CPU Alarm
+    Value: !Ref RouterHighCPUAlarm
